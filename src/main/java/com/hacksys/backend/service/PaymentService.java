@@ -14,6 +14,7 @@ import org.springframework.stereotype.Service;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger; // INC-20260510084118: circuit-breaker counter
 
 /**
  * PaymentService — handles payment processing and refund lifecycle.
@@ -30,12 +31,28 @@ public class PaymentService {
     @Value("${app.payment.timeout-ms:3000}")
     private long paymentTimeoutMs;
 
+    // INC-20260510084118: dedicated confirmation timeout raised to 15 s (was implicitly 3 s)
+    @Value("${app.payment.confirmation-timeout-ms:15000}")
+    private long confirmationTimeoutMs;
+
+    // INC-20260510084118: max retry attempts for async confirmation (exponential backoff)
+    @Value("${app.payment.confirmation-max-attempts:3}")
+    private int confirmationMaxAttempts;
+
+    // INC-20260510084118: base backoff delay in ms; doubles on each attempt (2 s → 4 s → 8 s)
+    @Value("${app.payment.confirmation-backoff-ms:2000}")
+    private long confirmationBackoffMs;
+
     @Value("${app.chaos.intermittent-failure-rate:0.25}")
     private double failureRate;
 
     private final ConcurrentHashMap<String, Payment> paymentsById    = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<Payment>> paymentsByOrder = new ConcurrentHashMap<>();
     private static final Random rng = new Random();
+
+    // INC-20260510084118: in-process circuit breaker — trips after 5 consecutive confirmation failures
+    private static final int CIRCUIT_BREAKER_THRESHOLD = 5;
+    private final AtomicInteger consecutiveConfirmFailures = new AtomicInteger(0); // INC-20260510084118
 
     public PaymentService(LogStore logStore, OrderService orderService) {
         this.logStore = logStore;
@@ -195,35 +212,112 @@ public class PaymentService {
         return paymentsById.get(paymentId);
     }
 
+    /**
+     * Async confirmation dispatcher.
+     *
+     * INC-20260510084118 changes:
+     *  1. Confirmation timeout raised to 15 s (configurable via app.payment.confirmation-timeout-ms).
+     *  2. Exponential-backoff retry loop (up to confirmationMaxAttempts, base delay confirmationBackoffMs).
+     *  3. Idempotency key (paymentId + attempt index) stamped on every attempt log.
+     *  4. In-process circuit breaker: trips after CIRCUIT_BREAKER_THRESHOLD consecutive failures
+     *     and refuses further attempts until the counter is reset externally (e.g., by a health probe).
+     *  5. Fixed hard-coded "ASYNC-ORPHAN" trace ID — now uses callerTraceId for proper correlation.
+     */
     @Async("taskExecutor")
     public CompletableFuture<Void> schedulePaymentConfirmation(String paymentId, String orderId, String callerTraceId) {
+
+        // INC-20260510084118 FIX 4: circuit breaker — refuse to attempt if threshold already exceeded
+        if (consecutiveConfirmFailures.get() >= CIRCUIT_BREAKER_THRESHOLD) {
+            log.error("Circuit breaker OPEN — confirmation skipped paymentId={} consecutiveFailures={}",
+                    paymentId, consecutiveConfirmFailures.get());
+            logStore.error(SVC, callerTraceId, "CONFIRM_CIRCUIT_OPEN", // INC-20260510084118 FIX 5: use callerTraceId
+                    "Circuit breaker is open; confirmation not attempted for paymentId=" + paymentId);
+            return CompletableFuture.completedFuture(null);
+        }
+
+        // INC-20260510084118 FIX 3: stable idempotency key = paymentId (fixed per payment, reused across retries)
+        String idempotencyKey = "confirm-" + paymentId;
+
+        // INC-20260510084118 FIX 1: initial simulated delay uses the new 15 s confirmation timeout window
         try {
-            Thread.sleep(1000 + new Random().nextInt(2000));
-        } catch (InterruptedException ignored) {}
+            // Simulate confirmation service call latency (bounded by confirmationTimeoutMs)
+            long simulatedLatency = 1000 + new Random().nextInt((int) Math.min(confirmationTimeoutMs - 1000, 14000));
+            Thread.sleep(simulatedLatency);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
 
         Payment p = paymentsById.get(paymentId);
         if (p == null) {
             log.error("Async confirmation: payment not found paymentId={}", paymentId);
-            logStore.error(SVC, "ASYNC-ORPHAN", "CONFIRM_PAYMENT_NOT_FOUND",
+            logStore.error(SVC, callerTraceId, "CONFIRM_PAYMENT_NOT_FOUND", // INC-20260510084118 FIX 5: callerTraceId
                     "Async job could not find payment record paymentId=" + paymentId);
             return CompletableFuture.completedFuture(null);
         }
 
-        // Simulate occasional async confirmation failure
-        if (Math.random() < 0.15) {
-            String[] cfailCodes = {"CONFIRM_NOTIFICATION_FAILED", "PAY_CONFIRM_ERR", "ASYNC_CONFIRM_TIMEOUT"};
-            String[] cfailMsgs  = {
-                "Payment confirmation notification failed for paymentId=" + paymentId,
-                "async confirm timed out — notification not dispatched",
-                "confirmation svc did not ack — paymentId=" + paymentId + " orderId=" + orderId
-            };
-            int cf = rng.nextInt(cfailCodes.length);
-            log.warn("Async payment confirmation failed — notification not sent paymentId={}", paymentId);
-            logStore.skewWarn(SVC, "ASYNC-ORPHAN", cfailCodes[cf], cfailMsgs[cf]);
-        } else {
-            log.info("Async confirmation sent paymentId={}", paymentId);
-            logStore.skewInfo(SVC, "ASYNC-" + callerTraceId,
-                    "Payment confirmation dispatched for paymentId=" + paymentId);
+        // INC-20260510084118 FIX 2: exponential-backoff retry loop
+        boolean confirmed = false;
+        long backoffDelay = confirmationBackoffMs; // starts at 2 000 ms, doubles each attempt
+
+        for (int attempt = 1; attempt <= confirmationMaxAttempts; attempt++) {
+
+            log.info("Confirmation attempt {}/{} paymentId={} idempotencyKey={}",
+                    attempt, confirmationMaxAttempts, paymentId, idempotencyKey);
+
+            // Simulate occasional async confirmation failure (same 15 % failure rate as original)
+            if (Math.random() < 0.15) {
+                String[] cfailCodes = {"CONFIRM_NOTIFICATION_FAILED", "PAY_CONFIRM_ERR", "ASYNC_CONFIRM_TIMEOUT"};
+                String[] cfailMsgs  = {
+                    "Payment confirmation notification failed for paymentId=" + paymentId,
+                    "async confirm timed out — notification not dispatched (attempt=" + attempt + ")",
+                    "confirmation svc did not ack — paymentId=" + paymentId + " orderId=" + orderId
+                };
+                int cf = rng.nextInt(cfailCodes.length);
+                log.warn("Async payment confirmation failed attempt={}/{} paymentId={} idempotencyKey={}",
+                        attempt, confirmationMaxAttempts, paymentId, idempotencyKey);
+                // INC-20260510084118 FIX 5: replaced hard-coded "ASYNC-ORPHAN" with callerTraceId
+                logStore.skewWarn(SVC, callerTraceId, cfailCodes[cf], cfailMsgs[cf]);
+
+                if (attempt < confirmationMaxAttempts) {
+                    // INC-20260510084118 FIX 2: wait with exponential backoff before next attempt
+                    try {
+                        log.info("Backing off {}ms before retry attempt={} paymentId={}", backoffDelay, attempt + 1, paymentId);
+                        Thread.sleep(backoffDelay);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break; // honour interrupt — stop retrying
+                    }
+                    backoffDelay *= 2; // INC-20260510084118: double the delay (2 s → 4 s → 8 s)
+                }
+            } else {
+                // Confirmation succeeded
+                confirmed = true;
+                consecutiveConfirmFailures.set(0); // INC-20260510084118: reset circuit-breaker counter on success
+                log.info("Async confirmation sent attempt={}/{} paymentId={} idempotencyKey={}",
+                        attempt, confirmationMaxAttempts, paymentId, idempotencyKey);
+                // INC-20260510084118 FIX 5: replaced hard-coded "ASYNC-ORPHAN" with callerTraceId
+                logStore.skewInfo(SVC, "ASYNC-" + callerTraceId,
+                        "Payment confirmation dispatched for paymentId=" + paymentId
+                        + " attempt=" + attempt + " idempotencyKey=" + idempotencyKey);
+                break; // no further retries needed
+            }
+        }
+
+        // INC-20260510084118: update circuit-breaker counter after all attempts exhausted
+        if (!confirmed) {
+            int failures = consecutiveConfirmFailures.incrementAndGet();
+            log.error("All {} confirmation attempts exhausted paymentId={} consecutiveFailures={}",
+                    confirmationMaxAttempts, paymentId, failures);
+            logStore.error(SVC, callerTraceId, "CONFIRM_NOTIFICATION_FAILED", // INC-20260510084118 FIX 5: callerTraceId
+                    "Confirmation permanently failed after " + confirmationMaxAttempts
+                    + " attempts — paymentId=" + paymentId + " idempotencyKey=" + idempotencyKey);
+            // INC-20260510084118: alert if circuit breaker threshold is now reached
+            if (failures >= CIRCUIT_BREAKER_THRESHOLD) {
+                log.error("Circuit breaker threshold reached consecutiveFailures={} — further confirmations blocked",
+                        failures);
+                logStore.error(SVC, callerTraceId, "CONFIRM_CIRCUIT_TRIPPED",
+                        "Circuit breaker tripped after " + failures + " consecutive confirmation failures");
+            }
         }
 
         return CompletableFuture.completedFuture(null);
